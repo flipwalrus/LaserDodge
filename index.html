@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Laser Dodge</title>
+<style>
+  body {
+    margin: 0;
+    background: #111;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    height: 100vh;
+    font-family: -apple-system, sans-serif;
+    color: #ccc;
+  }
+  canvas { background: #000; border: 1px solid #333; display: block; }
+  .hint { margin-top: 10px; font-size: 13px; opacity: 0.6; }
+</style>
+</head>
+<body>
+<canvas id="game" width="900" height="560"></canvas>
+<div class="hint">Arrow keys or WASD to move &middot; R to restart after game over</div>
+
+<script>
+(() => {
+  // ---------- Setup ----------
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  // Top strip reserved for the HUD (title + score). The play area sits
+  // below this; lasers also stay within the play area's y range so the
+  // HUD strip is purely visual chrome, never crossed by gameplay.
+  const HUD_HEIGHT = 60;
+
+  // The play area is the rectangle the player is allowed to move inside.
+  // We confine them to the left ~35% of the canvas. Lasers travel through
+  // and past this area from the right edge.
+  const playArea = {
+    x: 0,
+    y: HUD_HEIGHT,
+    width: canvas.width * 0.35,
+    height: canvas.height - HUD_HEIGHT,
+  };
+
+  // ---------- Player ----------
+  // All movement values are in pixels-per-second so the game is
+  // framerate-independent (we multiply by dt in update()).
+  const player = {
+    x: 40,
+    y: playArea.y + playArea.height / 2 - 15,
+    width: 30,
+    height: 30,
+    speed: 320,
+  };
+
+  // ---------- Lasers ----------
+  // Each laser carries its own speed and a `type` field so future
+  // variants slot in without changing the loop.
+  const lasers = [];
+
+  // Difficulty is a pure function of elapsed time. One place to tune
+  // the whole curve. All values scale smoothly with `t` (seconds).
+  //
+  // Design: aggressive opening, no plateau. Spawn interval is asymptotic
+  // (approaches ~0.1s but never reaches it, so the game can't spawn
+  // infinite lasers per frame). Speed and laser count grow linearly
+  // forever — no caps — so late-game ramps unboundedly.
+  function difficulty(t) {
+    return {
+      spawnInterval: 0.1 + 0.45 / (1 + t * 0.04),
+      speedMin: 260 + t * 5,
+      speedMax: 380 + t * 9,
+      maxLasers: 5 + Math.floor(t / 4),
+    };
+  }
+
+  function spawnLaser() {
+    const d = difficulty(elapsed);
+    const speed = d.speedMin + Math.random() * (d.speedMax - d.speedMin);
+    lasers.push({
+      x: canvas.width,
+      y: playArea.y + Math.random() * (playArea.height - 6),
+      width: 60,
+      height: 6,
+      speed,
+      type: 'standard',
+    });
+  }
+
+  // ---------- Starfield ----------
+  // Parallax background. `depth` (0..1) drives size/brightness/speed —
+  // far stars are tiny/dim/slow, near stars are bigger/brighter/faster.
+  // Constrained to y >= HUD_HEIGHT so it never sits behind the HUD text.
+  const NUM_STARS = 130;
+  const stars = [];
+  for (let i = 0; i < NUM_STARS; i++) {
+    const depth = Math.random();
+    stars.push({
+      x: Math.random() * canvas.width,
+      y: HUD_HEIGHT + Math.random() * (canvas.height - HUD_HEIGHT),
+      size: depth > 0.85 ? 2 : 1,
+      brightness: 0.2 + depth * 0.7,
+      speed: 10 + depth * 60,
+    });
+  }
+
+  function updateStars(dt) {
+    const minY = HUD_HEIGHT;
+    const range = canvas.height - HUD_HEIGHT;
+    for (const s of stars) {
+      s.x -= s.speed * dt;
+      if (s.x < -2) {
+        s.x = canvas.width + 2;
+        s.y = minY + Math.random() * range;
+      }
+    }
+  }
+
+  function drawStars() {
+    for (const s of stars) {
+      ctx.fillStyle = `rgba(255, 255, 255, ${s.brightness})`;
+      ctx.fillRect(s.x, s.y, s.size, s.size);
+    }
+  }
+
+  // ---------- Input ----------
+  // We don't act on keydown directly; we just record which keys are held
+  // and read that state inside update(). This gives smooth movement that
+  // doesn't rely on the OS key-repeat rate.
+  const keys = Object.create(null);
+  window.addEventListener('keydown', (e) => {
+    const k = e.key.toLowerCase();
+    keys[k] = true;
+    // Any key dismisses the start screen.
+    if (!started) {
+      started = true;
+      return;
+    }
+    if (gameOver && k === 'r') resetGame();
+  });
+  window.addEventListener('keyup', (e) => {
+    keys[e.key.toLowerCase()] = false;
+  });
+
+  // ---------- Game state ----------
+  let started = false;  // false on page load -> shows the start screen
+  let gameOver = false;
+  let elapsed = 0;      // seconds since the run started
+  let spawnTimer = 0;   // counts up to the current spawnInterval
+  let score = 0;        // derived from elapsed; shown in the HUD
+  let highScore = 0;    // best score this session (resets on page reload)
+
+  // Screen shake on collision. Tune these.
+  const SHAKE_DURATION = 0.35; // seconds
+  const SHAKE_MAGNITUDE = 14;  // pixels at peak
+  let shakeTime = 0;
+
+  function resetGame() {
+    player.x = 40;
+    player.y = playArea.y + playArea.height / 2 - 15;
+    lasers.length = 0;
+    elapsed = 0;
+    spawnTimer = 0;
+    score = 0;
+    shakeTime = 0;
+    gameOver = false;
+    // `started` stays true — restart goes straight back into play.
+  }
+
+  // ---------- Collision ----------
+  // AABB: two rectangles overlap iff they overlap on BOTH axes.
+  function collides(a, b) {
+    return a.x < b.x + b.width &&
+           a.x + a.width > b.x &&
+           a.y < b.y + b.height &&
+           a.y + a.height > b.y;
+  }
+
+  // ---------- Update (logic only, no drawing) ----------
+  function update(dt) {
+    // Shake decays even on game-over so the impact plays out under
+    // the GAME OVER overlay.
+    if (shakeTime > 0) shakeTime = Math.max(0, shakeTime - dt);
+
+    // Starfield drifts always — keeps the start screen and game-over
+    // screen feeling alive instead of frozen.
+    updateStars(dt);
+
+    if (!started || gameOver) return;
+
+    elapsed += dt;
+    score = Math.floor(elapsed * 10);
+
+    let dx = 0, dy = 0;
+    if (keys['arrowleft']  || keys['a']) dx -= 1;
+    if (keys['arrowright'] || keys['d']) dx += 1;
+    if (keys['arrowup']    || keys['w']) dy -= 1;
+    if (keys['arrowdown']  || keys['s']) dy += 1;
+
+    // Normalize diagonals so moving up+right isn't ~1.41x faster.
+    if (dx !== 0 && dy !== 0) {
+      const inv = 1 / Math.sqrt(2);
+      dx *= inv;
+      dy *= inv;
+    }
+
+    player.x += dx * player.speed * dt;
+    player.y += dy * player.speed * dt;
+
+    // Clamp to play area.
+    const maxX = playArea.x + playArea.width  - player.width;
+    const maxY = playArea.y + playArea.height - player.height;
+    if (player.x < playArea.x) player.x = playArea.x;
+    if (player.y < playArea.y) player.y = playArea.y;
+    if (player.x > maxX) player.x = maxX;
+    if (player.y > maxY) player.y = maxY;
+
+    // Spawner: tick the timer; when it crosses the current interval AND
+    // we're under the concurrent-laser cap, spawn one and reset.
+    const d = difficulty(elapsed);
+    spawnTimer += dt;
+    if (spawnTimer >= d.spawnInterval && lasers.length < d.maxLasers) {
+      spawnLaser();
+      spawnTimer = 0;
+    }
+
+    // Lasers: move left. Iterate backward so splice() inside the loop is safe.
+    for (let i = lasers.length - 1; i >= 0; i--) {
+      const l = lasers[i];
+      l.x -= l.speed * dt;
+      if (l.x + l.width < 0) {
+        lasers.splice(i, 1);
+        continue;
+      }
+      if (collides(player, l)) {
+        gameOver = true;
+        shakeTime = SHAKE_DURATION;
+        if (score > highScore) highScore = score;
+      }
+    }
+  }
+
+  // ---------- Draw (rendering only, reads state) ----------
+  function draw() {
+    // Clear the real canvas first (background never shakes — only the
+    // contents do, so the edge of the shake doesn't reveal black bars).
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    // Apply screen shake: random offset, decaying linearly with shakeTime.
+    let shakeX = 0, shakeY = 0;
+    if (shakeTime > 0) {
+      const intensity = shakeTime / SHAKE_DURATION; // 1 -> 0
+      shakeX = (Math.random() * 2 - 1) * SHAKE_MAGNITUDE * intensity;
+      shakeY = (Math.random() * 2 - 1) * SHAKE_MAGNITUDE * intensity;
+    }
+    ctx.save();
+    ctx.translate(shakeX, shakeY);
+
+    // Starfield: drawn first so everything else sits on top of it.
+    drawStars();
+
+    // HUD-to-play-area divider: purple half-opacity line across the
+    // full canvas width.
+    ctx.strokeStyle = 'rgba(180, 110, 230, 0.5)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(0, playArea.y);
+    ctx.lineTo(canvas.width, playArea.y);
+    ctx.stroke();
+
+    // Play area boundary: solid purple half-opacity rectangle.
+    ctx.strokeRect(playArea.x + 1, playArea.y + 1,
+                   playArea.width - 2, playArea.height - 2);
+    ctx.lineWidth = 1;
+
+    // Player
+    ctx.fillStyle = '#3df';
+    ctx.fillRect(player.x, player.y, player.width, player.height);
+
+    // Lasers: pointed at both ends ("dart" shape) for a fast-moving feel.
+    // Built as a single Path2D and filled in one call.
+    //
+    //   <======>     6 vertices per laser:
+    //                  front tip, top-front, top-back, back tip,
+    //                  bottom-back, bottom-front
+    //
+    // The taper width = laser height, so the points are 45° wedges.
+    // To turn this into a streak/trail later, just lengthen the back
+    // taper (replace `x + w - taper` with `x + w - taper * 4` etc).
+    ctx.fillStyle = '#f44';
+    ctx.beginPath();
+    for (const l of lasers) {
+      const x = l.x, y = l.y, w = l.width, h = l.height;
+      const cy = y + h / 2;
+      const taper = h;
+      const bodyL = x + taper;
+      const bodyR = x + w - taper;
+      ctx.moveTo(x, cy);
+      ctx.lineTo(bodyL, y);
+      ctx.lineTo(bodyR, y);
+      ctx.lineTo(x + w, cy);
+      ctx.lineTo(bodyR, y + h);
+      ctx.lineTo(bodyL, y + h);
+      ctx.closePath();
+    }
+    ctx.fill();
+
+    // HUD strip (above the play area).
+    // Persistent title, centered top.
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#b46eff';
+    ctx.font = 'bold 22px sans-serif';
+    ctx.fillText('LASER DODGE', canvas.width / 2, 26);
+
+    // Score + best, sitting just above the play area's top edge.
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 20px sans-serif';
+    ctx.fillText('Score: ' + score, 14, 52);
+    ctx.fillStyle = '#ffd070';
+    ctx.font = '16px sans-serif';
+    ctx.fillText('Best: ' + highScore, 160, 52);
+
+    if (!started) {
+      // ---- Start screen ----
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.78)';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#b46eff';
+      ctx.font = 'bold 64px sans-serif';
+      ctx.fillText('LASER DODGE', canvas.width / 2, canvas.height / 2 - 50);
+      ctx.fillStyle = '#ddd';
+      ctx.font = '18px sans-serif';
+      ctx.fillText('Arrow keys or WASD to move', canvas.width / 2, canvas.height / 2 + 0);
+      ctx.fillText('Stay alive. Lasers get faster.', canvas.width / 2, canvas.height / 2 + 26);
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 22px sans-serif';
+      ctx.fillText('Press any key to start', canvas.width / 2, canvas.height / 2 + 76);
+    } else if (gameOver) {
+      // ---- Game over screen ----
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#ff3030';
+      ctx.font = 'bold 80px sans-serif';
+      ctx.fillText('GAME OVER', canvas.width / 2, canvas.height / 2 - 30);
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 24px sans-serif';
+      ctx.fillText('Score: ' + score, canvas.width / 2, canvas.height / 2 + 22);
+      ctx.fillStyle = '#ffd070';
+      ctx.font = '20px sans-serif';
+      ctx.fillText('Best: ' + highScore, canvas.width / 2, canvas.height / 2 + 50);
+      ctx.fillStyle = '#aaa';
+      ctx.font = '18px sans-serif';
+      ctx.fillText('Press R to restart', canvas.width / 2, canvas.height / 2 + 90);
+    }
+
+    ctx.restore();
+  }
+
+  // ---------- Game loop ----------
+  // requestAnimationFrame gives us a timestamp; we convert the gap since
+  // the last frame into seconds (`dt`) so all motion is time-based.
+  // Cap dt to avoid huge jumps if the tab is backgrounded.
+  let lastTime = performance.now();
+  function loop(now) {
+    const dt = Math.min((now - lastTime) / 1000, 0.05);
+    lastTime = now;
+    update(dt);
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
